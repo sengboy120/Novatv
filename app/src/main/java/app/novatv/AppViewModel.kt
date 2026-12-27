@@ -6,8 +6,10 @@ import androidx.lifecycle.viewModelScope
 import app.novatv.net.EmbyLike
 import app.novatv.net.PlexApi
 import app.novatv.net.PlexAuth
+import app.novatv.net.ReportState
 import app.novatv.net.Streams
 import app.novatv.net.VideoCaps
+import app.novatv.net.WatchSync
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -17,6 +19,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.Executors
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -69,6 +72,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         stopLogoServer()
+        watchExec.shutdown()
         super.onCleared()
     }
 
@@ -88,6 +92,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _entries = MutableStateFlow<List<MediaEntry>>(emptyList())
 
+    private val _watch = MutableStateFlow<Map<String, WatchState>>(emptyMap())
+    /** Entry id -> where the viewer got to, as known by the server. */
+    val watch: StateFlow<Map<String, WatchState>> = _watch.asStateFlow()
+
+    /** One thread for everything about watch state, so reports and reads reach the server in order. */
+    private val watchExec = Executors.newSingleThreadExecutor()
+
     private val _channels = MutableStateFlow<List<Channel>>(emptyList())
     val channels: StateFlow<List<Channel>> = _channels.asStateFlow()
 
@@ -100,7 +111,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _busy = MutableStateFlow(false)
     val busy: StateFlow<Boolean> = _busy.asStateFlow()
 
-    private val _screen = MutableStateFlow(if (store.loadServers().isEmpty()) Screen.SETTINGS else Screen.PLAYER)
+    /** The whole library, for Benflix. */
+    val entries: StateFlow<List<MediaEntry>> = _entries.asStateFlow()
+
+    private val _screen = MutableStateFlow(if (store.loadServers().isEmpty()) Screen.SETTINGS else Screen.HOME)
     val screen: StateFlow<Screen> = _screen.asStateFlow()
 
     /** Bumped whenever the player should (re)tune to whatever is on air now. */
@@ -185,8 +199,105 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- screens -------------------------------------------------------------------------------
 
+    /** Where BACK in Settings returns to. */
+    private var settingsReturn = Screen.HOME
+
     fun openSettings() {
+        val cur = _screen.value
+        if (cur == Screen.HOME || cur == Screen.PLAYER || cur == Screen.FLIX) settingsReturn = cur
         _screen.value = Screen.SETTINGS
+    }
+
+    /** True if the viewer used Benflix last: the start screen puts the focus there. */
+    val lastWasFlix: Boolean
+        get() = store.lastWasFlix
+
+    fun openHome() {
+        _screen.value = Screen.HOME
+    }
+
+    /** Benlive: the live channels. */
+    fun openLive() {
+        store.lastWasFlix = false
+        _screen.value = Screen.PLAYER
+    }
+
+    /** Benflix: the on-demand library. */
+    fun openFlix() {
+        store.lastWasFlix = true
+        _screen.value = Screen.FLIX
+        refreshWatch()
+    }
+
+    // ---- Benflix -------------------------------------------------------------------------------
+
+    private val _flix = MutableStateFlow(FlixState())
+    val flix: StateFlow<FlixState> = _flix.asStateFlow()
+
+    fun setFlix(s: FlixState) {
+        _flix.value = s
+    }
+
+    /** Poster that had the focus last, so the grid can give it back after a detail page or the player. */
+    var flixFocusKey: String? = null
+
+    private val _vod = MutableStateFlow<VodRequest?>(null)
+    val vod: StateFlow<VodRequest?> = _vod.asStateFlow()
+
+    fun playVod(request: VodRequest) {
+        _vod.value = request
+        _screen.value = Screen.FLIX_PLAY
+    }
+
+    /** Starts [e] where the server says it was left. */
+    fun playVod(e: MediaEntry) = playVod(VodRequest(e, resumeMs(e)))
+
+    fun resumeMs(e: MediaEntry): Long {
+        val pos = _watch.value[e.id]?.positionMs ?: 0L
+        return if (e.durationMs > 0L && pos > e.durationMs - 15_000L) 0L else pos
+    }
+
+    fun nextEpisode(e: MediaEntry): MediaEntry? = Library.nextEpisode(_entries.value, e)
+
+    fun refreshWatch() {
+        watchExec.execute {
+            for (s in _servers.value.filter { it.enabled }) {
+                val got = try {
+                    WatchSync.fetch(s, store.clientId)
+                } catch (e: Exception) {
+                    continue // unreachable: keep what we have
+                }
+                val prefix = "${s.id}:"
+                val next = HashMap(_watch.value.filterKeys { !it.startsWith(prefix) })
+                for ((item, state) in got) next[prefix + item] = state
+                _watch.value = next
+            }
+        }
+    }
+
+    /** Benflix playback progress: remembered here at once and sent to the server in the background. */
+    fun reportVod(
+        e: MediaEntry,
+        sourceId: String,
+        playSessionId: String,
+        positionMs: Long,
+        state: ReportState,
+        transcoded: Boolean
+    ) {
+        val server = _servers.value.firstOrNull { it.id == e.serverId } ?: return
+        watchExec.execute {
+            val old = _watch.value[e.id] ?: WatchState()
+            val dur = e.durationMs
+            val finished = dur > 0L && positionMs >= dur * 92L / 100L
+            // like the servers do: the first few percent don't count, the last few mean "watched"
+            val keep = if (finished || (dur > 0L && positionMs < dur * 3L / 100L)) 0L else positionMs
+            _watch.value = _watch.value + (e.id to WatchState(keep, old.played || finished, System.currentTimeMillis()))
+            try {
+                WatchSync.report(server, e, store.clientId, sourceId, playSessionId, positionMs, state, transcoded)
+            } catch (ex: Exception) {
+                // server busy or away: the next report carries the newer position anyway
+            }
+        }
     }
 
     fun openReorder() {
@@ -221,9 +332,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 cancelPlexLink()
                 _screen.value = Screen.SETTINGS
             }
-            Screen.SETTINGS -> _screen.value = Screen.PLAYER
+            Screen.SETTINGS -> {
+                _screen.value = settingsReturn
+                if (settingsReturn == Screen.FLIX) refreshWatch()
+            }
             Screen.REORDER -> _screen.value = Screen.SETTINGS
-            Screen.PLAYER -> Unit
+            Screen.FLIX -> _screen.value = Screen.HOME
+            Screen.FLIX_PLAY -> _screen.value = Screen.FLIX
+            Screen.PLAYER, Screen.HOME -> Unit
         }
     }
 
@@ -246,6 +362,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             refreshAgain = false
             refreshOnce()
         } while (refreshAgain)
+        refreshWatch()
     }
 
     private fun refreshOnce() {

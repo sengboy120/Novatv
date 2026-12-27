@@ -57,7 +57,7 @@ import kotlinx.coroutines.delay
 
 private val bitrates = listOf(2, 4, 8, 12, 20, 40)
 
-private fun stepBitrate(cur: Int, dir: Int): Int {
+internal fun stepBitrate(cur: Int, dir: Int): Int {
     var i = bitrates.indexOfFirst { it >= cur }
     if (i < 0) i = bitrates.size - 1
     return bitrates[(i + dir).coerceIn(0, bitrates.size - 1)]
@@ -296,7 +296,7 @@ fun SettingsScreen(vm: AppViewModel) {
         }
 
         Spacer(Modifier.height(18.dp))
-        NeonButton("◀  BACK TO TV", onClick = { vm.back() }, accent = Nova.magenta)
+        NeonButton("◀  BACK", onClick = { vm.back() }, accent = Nova.magenta)
         Spacer(Modifier.height(30.dp))
     }
 }

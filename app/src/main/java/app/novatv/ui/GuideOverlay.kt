@@ -130,6 +130,8 @@ fun GuideOverlay(
     onTune: (Channel) -> Unit,
     onSettings: () -> Unit,
     onClose: () -> Unit,
+    /** Switches to the on-demand library. */
+    onBenflix: () -> Unit,
     /** Looks up video / audio details of a programme for the info panel (null = not available). */
     loadInfo: suspend (MediaEntry) -> StreamsInfo? = { null }
 ) {
@@ -329,13 +331,15 @@ fun GuideOverlay(
                     )
                 )
                 Spacer(Modifier.width(14.dp))
-                Text("CHANNEL GUIDE", color = Nova.textDim, fontSize = 12.sp, letterSpacing = 4.sp)
+                Text("BENLIVE GUIDE", color = Nova.textDim, fontSize = 12.sp, letterSpacing = 4.sp)
                 Spacer(Modifier.weight(1f))
                 Text(fmtDateLong(nowMs), color = Nova.textDim, fontSize = 15.sp, fontWeight = FontWeight.Normal)
                 Spacer(Modifier.width(12.dp))
                 Text(fmtTime(nowMs), color = Nova.text, fontSize = 20.sp, fontWeight = FontWeight.Light)
                 Spacer(Modifier.width(18.dp))
-                Box(Modifier.onFocusChanged { if (it.hasFocus) zone = 2 }) {
+                Row(Modifier.onFocusChanged { if (it.hasFocus) zone = 2 }) {
+                    NeonButton("⇄  BENFLIX", onClick = onBenflix, accent = Nova.magenta, compact = true)
+                    Spacer(Modifier.width(10.dp))
                     NeonButton("SETTINGS", onClick = onSettings, accent = Nova.violet, compact = true)
                 }
                 if (!isTv) {

@@ -11,8 +11,20 @@ android {
         applicationId = "app.novatv"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 10
+        versionName = "10.0"
+    }
+
+    // One fixed signing key for every build. The CI runner would otherwise invent a new debug key each time, and
+    // Android refuses to update an app signed with a different key - the old copy would have to be uninstalled
+    // first, which also wipes the uploaded channel logos and settings.
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("bendit.keystore")
+            storePassword = "benditTV2026"
+            keyAlias = "bendit"
+            keyPassword = "benditTV2026"
+        }
     }
 
     buildTypes {

@@ -1,5 +1,7 @@
 package app.novatv.ui
 
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -104,6 +106,9 @@ fun TrackMenu(
     audio: List<TrackRowData>,
     transcoded: Boolean,
     adjust: AdjustState,
+    modes: List<TrackRowData>,
+    maxMbps: Int,
+    onBitrate: (Int) -> Unit,
     onClose: () -> Unit
 ) {
     val first = remember { FocusRequester() }
@@ -190,6 +195,18 @@ fun TrackMenu(
                 Text("No other audio tracks", color = Nova.textDim, fontSize = 14.sp)
             }
             audio.forEach { c -> TrackRow(c, null, onClose) }
+
+            Spacer(Modifier.height(8.dp))
+            Text("PLAYBACK", color = Nova.violet, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 3.sp)
+            modes.forEach { c -> TrackRow(c, null, onClose) }
+            AdjustRow(
+                label = "Max bitrate",
+                value = "$maxMbps Mbps",
+                hint = "◀ lower  higher ▶  (transcode)",
+                enabled = true,
+                onStep = { dir, _ -> onBitrate(dir) },
+                onReset = { }
+            )
         }
     }
 }
@@ -405,25 +422,21 @@ fun SubtitleOverlay(
                     .padding(start = 80.dp, end = 80.dp)
                     .offset(y = -bottom)
             ) {
-                Text(
-                    line,
-                    textAlign = TextAlign.Center,
-                    style = TextStyle(
-                        color = Color.White,
-                        fontSize = (26f * sizePct.coerceIn(40, 250) / 100f).sp,
-                        fontWeight = FontWeight.Medium,
-                        shadow = Shadow(color = Color.Black, offset = Offset(0f, 0f), blurRadius = 12f)
-                    ),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color(0x66000000))
-                        .padding(horizontal = 12.dp, vertical = 3.dp)
+                // thin black outline under white text, like subtitles on a TV (no box behind it)
+                val base = TextStyle(
+                    fontSize = (26f * sizePct.coerceIn(40, 250) / 100f).sp,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.Center
                 )
+                val width = with(LocalDensity.current) { (3f * sizePct.coerceIn(40, 250) / 100f).dp.toPx() }
+                Text(line, style = base.copy(color = Color.Black, drawStyle = Stroke(width = width, join = StrokeJoin.Round)))
+                Text(line, style = base.copy(color = Color.White))
             }
         }
     }
 }
 
+// ------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------
 // Control bar (Pause / Restart / Go Live / ...)
 // ------------------------------------------------------------------------------------------------
@@ -433,14 +446,25 @@ enum class Ctl(val label: String) {
     RESTART("Restart"),
     LIVE("Go Live"),
     GUIDE("Guide"),
-    SURF("Channel Surf"),
+    SURF("Channel Toggle"),
     TRACKS("Audio & Subs"),
-    INFO("Info")
+    INFO("Info"),
+    BACK10("−10s"),
+    FWD30("+30s"),
+    LIBRARY("Library");
+
+    companion object {
+        /** Buttons on the Benlive bar, left to right. */
+        val live = listOf(PLAY_PAUSE, RESTART, LIVE, GUIDE, SURF, TRACKS, INFO)
+        /** Buttons on the Benflix bar. */
+        val onDemand = listOf(PLAY_PAUSE, BACK10, FWD30, RESTART, TRACKS, INFO, LIBRARY)
+    }
 }
 
 @Composable
 fun ControlBar(
-    ch: Channel,
+    /** The channel being watched, or null for Benflix. */
+    ch: Channel?,
     entry: MediaEntry,
     next: Program?,
     live: Boolean,
@@ -452,10 +476,11 @@ fun ControlBar(
     endClockMs: Long,
     infoLines: List<Pair<String, String>>?,
     modifier: Modifier = Modifier,
+    controls: List<Ctl> = Ctl.live,
     onActivate: (Int) -> Unit = {},
     onChannel: (Int) -> Unit = {}
 ) {
-    val acc = remember(ch.iconKey) { accentOf(ch.iconKey) }
+    val acc = remember(ch?.iconKey) { accentOf(ch?.iconKey ?: "") }
     val ctx = LocalContext.current
     val touch = remember { !Device.isTv(ctx) }
     // narrow screens (a phone held sideways): icon-only buttons, smaller title, no "up next"
@@ -476,12 +501,14 @@ fun ControlBar(
                 Spacer(Modifier.height(14.dp))
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                ChannelBadge(ch.iconKey, size = if (narrow) 52.dp else 66.dp, chId = ch.id)
-                Spacer(Modifier.width(14.dp))
+                if (ch != null) {
+                    ChannelBadge(ch.iconKey, size = if (narrow) 52.dp else 66.dp, chId = ch.id)
+                    Spacer(Modifier.width(14.dp))
+                }
                 Column(Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            "CH ${"%02d".format(ch.number)}  ·  ${ch.name.uppercase()}",
+                            if (ch != null) "CH ${"%02d".format(ch.number)}  ·  ${ch.name.uppercase()}" else "BENFLIX",
                             color = acc.c1,
                             fontSize = 12.sp,
                             letterSpacing = 2.sp,
@@ -489,7 +516,7 @@ fun ControlBar(
                             overflow = TextOverflow.Ellipsis
                         )
                         Spacer(Modifier.width(12.dp))
-                        StatusChip(live, paused, transcoded)
+                        StatusChip(live, paused, transcoded, onDemand = ch == null)
                     }
                     Text(
                         entry.displayTitle,
@@ -551,7 +578,7 @@ fun ControlBar(
                 horizontalArrangement = Arrangement.spacedBy(9.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Ctl.values().forEachIndexed { i, c ->
+                controls.forEachIndexed { i, c ->
                     val label = when (c) {
                         Ctl.PLAY_PAUSE -> if (paused) "Play" else "Pause"
                         Ctl.LIVE -> if (live && !paused) "Live" else "Go Live"
@@ -563,7 +590,7 @@ fun ControlBar(
                         touch = touch, onClick = { onActivate(i) }
                     )
                 }
-                if (touch) {
+                if (touch && ch != null) {
                     TextBtn("CH −", acc.c1) { onChannel(-1) }
                     TextBtn("CH +", acc.c1) { onChannel(1) }
                 }
@@ -573,9 +600,10 @@ fun ControlBar(
 }
 
 @Composable
-private fun StatusChip(live: Boolean, paused: Boolean, transcoded: Boolean) {
+private fun StatusChip(live: Boolean, paused: Boolean, transcoded: Boolean, onDemand: Boolean = false) {
     val (text, color) = when {
         paused -> Pair("PAUSED", Color(0xFFFFC857))
+        onDemand -> Pair("ON DEMAND", Nova.magenta)
         live -> Pair("LIVE", Color(0xFFFF4D6D))
         else -> Pair("TIME-SHIFT", Nova.violet)
     }
@@ -701,6 +729,26 @@ private fun CtlIcon(ctl: Ctl, paused: Boolean, tint: Color) {
                 )
                 drawLine(tint, Offset(s * 0.32f, s * 0.86f), Offset(s * 0.68f, s * 0.86f), sw, StrokeCap.Round)
             }
+            Ctl.BACK10, Ctl.FWD30 -> {
+                // two small triangles pointing back / ahead
+                val dir = if (ctl == Ctl.FWD30) 1f else -1f
+                for (x in listOf(0.14f, 0.52f)) {
+                    val p = Path().apply {
+                        moveTo(s * (if (dir > 0) x else x + 0.34f), s * 0.22f)
+                        lineTo(s * (if (dir > 0) x + 0.34f else x), s * 0.5f)
+                        lineTo(s * (if (dir > 0) x else x + 0.34f), s * 0.78f)
+                        close()
+                    }
+                    drawPath(p, tint)
+                }
+            }
+            Ctl.LIBRARY -> {
+                for (x in listOf(0.12f, 0.56f)) {
+                    for (y in listOf(0.12f, 0.56f)) {
+                        drawRoundRect(tint, Offset(s * x, s * y), Size(s * 0.32f, s * 0.32f), CornerRadius(s * 0.05f))
+                    }
+                }
+            }
             Ctl.TRACKS -> {
                 drawRoundRect(
                     tint, Offset(s * 0.08f, s * 0.2f), Size(s * 0.84f, s * 0.6f), CornerRadius(s * 0.1f),
@@ -782,7 +830,7 @@ fun SurfPanel(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
-        Text("CHANNEL SURF", color = Nova.cyan, fontSize = 11.sp, letterSpacing = 3.sp, fontWeight = FontWeight.Bold)
+        Text("CHANNEL TOGGLE", color = Nova.cyan, fontSize = 11.sp, letterSpacing = 3.sp, fontWeight = FontWeight.Bold)
         for (k in 0 until rows) {
             val off = firstOff + k
             val idx = Math.floorMod(selected + off, n)
@@ -1137,6 +1185,25 @@ fun ExitDialog(noFocus: FocusRequester, onYes: () -> Unit, onNo: () -> Unit) {
                 NeonButton("YES, EXIT", onClick = onYes, accent = Nova.danger)
                 NeonButton("NO, STAY", onClick = onNo, accent = Nova.cyan, focusRequester = noFocus)
             }
+        }
+    }
+}
+
+/** Benflix full-screen message: next episode coming up, or a title that can't be played. */
+@Composable
+fun VodSlate(headline: String, title: String, detail: String) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color(0xF007070D)),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(32.dp)) {
+            Text(headline, color = Nova.cyan, fontSize = 14.sp, fontWeight = FontWeight.Bold, letterSpacing = 4.sp)
+            Spacer(Modifier.height(10.dp))
+            Text(title, color = Color.White, fontSize = 32.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+            Spacer(Modifier.height(8.dp))
+            Text(detail, color = Nova.textDim, fontSize = 14.sp, textAlign = TextAlign.Center)
         }
     }
 }

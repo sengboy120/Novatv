@@ -113,7 +113,8 @@ data class ChannelSettings(
     val minItems: Int = 8
 )
 
-enum class Screen { PLAYER, SETTINGS, ADD_SERVER, REORDER }
+/** HOME = choose Benlive or Benflix, PLAYER = Benlive, FLIX = Benflix library, FLIX_PLAY = Benflix player. */
+enum class Screen { HOME, PLAYER, FLIX, FLIX_PLAY, SETTINGS, ADD_SERVER, REORDER }
 
 // ---- playback / tracks -------------------------------------------------------------------------
 

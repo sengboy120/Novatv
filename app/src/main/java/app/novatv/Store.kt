@@ -124,6 +124,13 @@ class Store(context: Context) {
             .apply()
     }
 
+    /** Which half of the app was used last (Benlive / Benflix). */
+    var lastWasFlix: Boolean
+        get() = prefs.getBoolean("lastWasFlix", false)
+        set(value) {
+            prefs.edit().putBoolean("lastWasFlix", value).apply()
+        }
+
     var lastChannelId: String?
         get() = prefs.getString("lastChannel", null)
         set(value) {

@@ -39,10 +39,13 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
@@ -62,6 +65,10 @@ import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import app.novatv.DtsMode
+import app.novatv.MediaEntry
+import app.novatv.PlayMode
+import app.novatv.VodRequest
+import app.novatv.net.ReportState
 import app.novatv.AppViewModel
 import app.novatv.Channel
 import app.novatv.Program
@@ -123,8 +130,22 @@ private fun dtsHdOf(inf: StreamsInfo?, key: String?): Boolean {
     return a != null && Streams.isDtsHd(a)
 }
 
+/** What Benflix is playing right now, as the server knows it (for "continue watching"). */
+private class VodSession(
+    val entry: MediaEntry,
+    val sourceId: String,
+    val sessionId: String,
+    val transcoded: Boolean,
+    /** Added to the player's own clock (Plex transcodes start counting at 0). */
+    val posBase: Long
+) {
+    /** True once the picture really started: a failed start must not overwrite the saved position. */
+    var started = false
+}
+
+/** The player. [onDemand] = false: Benlive (follows the channel schedule); true: Benflix (the picked title). */
 @Composable
-fun PlayerScreen(vm: AppViewModel) {
+fun PlayerScreen(vm: AppViewModel, onDemand: Boolean = false) {
     val ctx = LocalContext.current
     val isTv = remember { Device.isTv(ctx) }
     // short screens (a phone held sideways) get a smaller guide header / preview window
@@ -135,6 +156,16 @@ fun PlayerScreen(vm: AppViewModel) {
     val busy by vm.busy.collectAsState()
     val status by vm.status.collectAsState()
     val playback by vm.playback.collectAsState()
+
+    // Benflix
+    val vodReq by vm.vod.collectAsState()
+    var vodNonce by remember { mutableIntStateOf(0) }
+    // the Benflix title the player actually holds (set once its stream is loaded)
+    var loadedId by remember { mutableStateOf("") }
+    var session by remember { mutableStateOf<VodSession?>(null) }
+    // a seek that needs a new stream (Plex transcode): where to restart
+    var seekTarget by remember { mutableStateOf<Long?>(null) }
+    var nextUp by remember { mutableStateOf<MediaEntry?>(null) }
 
     // overlays
     var guideOpen by remember { mutableStateOf(false) }
@@ -192,6 +223,11 @@ fun PlayerScreen(vm: AppViewModel) {
         )
     }
 
+    /** Ask the tune effect for a fresh stream of what should be playing. */
+    fun retune() {
+        if (onDemand) vodNonce += 1 else vm.retune()
+    }
+
     val exo = remember {
         val coreOnly = vm.playback.value.dtsMode == DtsMode.CORE
         val rf = object : DefaultRenderersFactory(ctx) {
@@ -227,11 +263,38 @@ fun PlayerScreen(vm: AppViewModel) {
             .build()
     }
 
+    fun vodPosition(): Long = (session?.posBase ?: posBaseMs) + exo.currentPosition
+
+    fun report(state: ReportState, positionMs: Long = vodPosition()) {
+        val s = session ?: return
+        if (!s.started) return
+        vm.reportVod(s.entry, s.sourceId, s.sessionId, positionMs.coerceAtLeast(0L), state, s.transcoded)
+    }
+
+    fun endSession(positionMs: Long = vodPosition()) {
+        report(ReportState.STOPPED, positionMs)
+        session = null
+    }
+
     DisposableEffect(exo) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
                     retried.remove(playingId)
+                    val s = session
+                    if (s != null && !s.started) {
+                        s.started = true
+                        report(ReportState.START)
+                    }
+                } else if (playbackState == Player.STATE_ENDED && onDemand) {
+                    val s = session ?: return
+                    val at = vodPosition()
+                    val dur = s.entry.durationMs
+                    // a stream that breaks off early must not count as watched
+                    val whole = dur <= 0L || at >= dur * 9L / 10L
+                    endSession(if (whole && dur > 0L) dur else at)
+                    val next = if (whole) vm.nextEpisode(s.entry) else null
+                    if (next != null) nextUp = next else vm.back()
                 } else if (playbackState == Player.STATE_ENDED) {
                     val ch = vm.currentChannel()
                     val p = if (ch != null) Scheduler.programAt(ch, vm.now()) else null
@@ -252,6 +315,7 @@ fun PlayerScreen(vm: AppViewModel) {
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 paused = !playWhenReady
+                report(if (playWhenReady) ReportState.PLAYING else ReportState.PAUSED)
             }
 
             override fun onTracksChanged(tracks: Tracks) {
@@ -276,27 +340,27 @@ fun PlayerScreen(vm: AppViewModel) {
                     forceDirect.remove(id)
                     if (!isTv && msg.contains("hevc")) vm.markHevcBroken()
                     playError = "Video decoder can't play this file - asking the server for H.264"
-                    vm.retune()
+                    retune()
                 } else if (!retried.contains(id)) {
                     // 1) one plain retry (network hiccups, the surface being resized ...)
                     retried.add(id)
                     playError = "Playback hiccup ($why) - retrying"
-                    vm.retune()
+                    retune()
                 } else if (curTranscoded && !forceTranscode.contains(id) && !forceDirect.contains(id)) {
                     // 2a) the server's transcode failed: try the original file
                     forceDirect.add(id)
                     playError = "Server transcode failed ($why) - trying direct play"
-                    vm.retune()
+                    retune()
                 } else if (!curTranscoded && !forceDirect.contains(id) && !forceTranscode.contains(id)) {
                     // 2b) the Shield can't decode the original: let the server convert it
                     forceTranscode.add(id)
                     playError = "Direct play failed ($why) - asking the server to transcode"
-                    vm.retune()
+                    retune()
                 } else {
                     // give up on this title for now, but leave the schedule alone
                     exo.stop()
-                    val p = if (c != null) Scheduler.programAt(c, vm.now()) else null
-                    val e = p?.entry
+                    val p = if (c != null && !onDemand) Scheduler.programAt(c, vm.now()) else null
+                    val e = if (onDemand) vm.vod.value?.entry else p?.entry
                     slate = SlateMsg(
                         "CAN'T PLAY THIS TITLE",
                         e?.displayTitle ?: "",
@@ -310,7 +374,25 @@ fun PlayerScreen(vm: AppViewModel) {
         exo.addListener(listener)
         onDispose {
             exo.removeListener(listener)
+            // leaving the player: tell the server where we stopped
+            endSession()
             exo.release()
+        }
+    }
+
+    // Benflix: pause when the app goes to the background, and keep the server's position fresh
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, exo) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (onDemand && event == Lifecycle.Event.ON_STOP) exo.playWhenReady = false
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(session) {
+        while (session != null) {
+            delay(10_000L)
+            report(if (exo.playWhenReady) ReportState.PLAYING else ReportState.PAUSED)
         }
     }
 
@@ -331,25 +413,97 @@ fun PlayerScreen(vm: AppViewModel) {
     val wantOwn = (!curTranscoded || curSoft) && effSub != null && effSub.isText && effSub.sidecarUrl.isNotEmpty()
     val ownActive = wantOwn && ownReady
 
+    /** A different item: forget the previous one's tracks and subtitles. */
+    fun resetTracks(audio: String?, sub: String?) {
+        audioKey = audio
+        subKey = sub
+        curInfo = null
+        cues = emptyList()
+        ownReady = false
+        ownFailed = false
+        subDelayMs = 0L
+        exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .build()
+    }
+
+    suspend fun prepareEntry(e: MediaEntry, startAt: Long): Prepared {
+        val prep: Prepared = try {
+            vm.prepare(e, startAt, forceDirect.contains(e.id), audioKey, subKey, forceTranscode.contains(e.id), forceH264.contains(e.id))
+        } catch (ex: CancellationException) {
+            throw ex
+        } catch (ex: Exception) {
+            Prepared(PlayRequest(e.streamUrl, null, emptyList(), startAt, false), null)
+        }
+        curInfo = prep.info
+        AudioHints.dtsHd = dtsHdOf(prep.info, audioKey ?: Streams.pickAudio(prep.info, playback.audioLang))
+        curTranscoded = prep.req.transcoded
+        curSoft = prep.req.softCapable
+        // Plex HLS starts at the requested offset, so the player's own clock begins at 0 there.
+        posBaseMs = if (prep.req.transcoded && prep.req.startMs == 0L) startAt else 0L
+        return prep
+    }
+
+    fun load(prep: Prepared) {
+        val b = MediaItem.Builder().setUri(prep.req.uri)
+        val mime = prep.req.mime
+        if (mime != null) b.setMimeType(mime)
+        exo.setMediaItem(b.build(), prep.req.startMs)
+        exo.prepare()
+    }
+
+    // ---- Benflix: play the picked title (again after a track / quality change) --------------------
+    LaunchedEffect(vodReq, vodNonce) {
+        if (!onDemand) return@LaunchedEffect
+        val r = vodReq ?: run {
+            vm.back()
+            return@LaunchedEffect
+        }
+        val e = r.entry
+        val fresh = e.id != loadedId
+        val startAt = if (fresh) (seekTarget ?: r.startMs) else (seekTarget ?: vodPosition())
+        // a new stream of the same title keeps pause; a new title always starts
+        val play = fresh || exo.playWhenReady
+        endSession()
+        slate = null
+        nextUp = null
+        if (e.id != playingId) {
+            seekTarget = null
+            resetTracks(r.audioKey, r.subKey)
+        }
+        playingId = e.id
+        val prep = prepareEntry(e, startAt)
+        seekTarget = null
+        val sessionId = android.net.Uri.parse(prep.req.uri).getQueryParameter("PlaySessionId")
+            ?: java.util.UUID.randomUUID().toString()
+        load(prep)
+        loadedId = e.id
+        session = VodSession(e, prep.info?.sourceId ?: e.itemId, sessionId, prep.req.transcoded, posBaseMs)
+        exo.playWhenReady = play
+        controlsTick += 1
+    }
+    // several presses of a seek button become one new stream
+    LaunchedEffect(seekTarget) {
+        if (seekTarget != null) {
+            delay(800L)
+            vodNonce += 1
+        }
+    }
+    LaunchedEffect(nextUp) {
+        val next = nextUp ?: return@LaunchedEffect
+        delay(8_000L)
+        vm.playVod(next)
+    }
+
     // ---- tune to whatever the schedule says is on air right now ----------------------------------
     LaunchedEffect(currentId, nonce) {
+        if (onDemand) return@LaunchedEffect
         val ch = vm.currentChannel() ?: return@LaunchedEffect
         val now = vm.now()
         val p = Scheduler.programAt(ch, now) ?: return@LaunchedEffect
         slate = null
-        if (p.entry.id != playingId) {
-            audioKey = null
-            subKey = null
-            curInfo = null
-            cues = emptyList()
-            ownReady = false
-            ownFailed = false
-            subDelayMs = 0L
-            exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
-                .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
-                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-                .build()
-        }
+        if (p.entry.id != playingId) resetTracks(null, null)
         playingId = p.entry.id
         val ovr = startOverrideMs
         startOverrideMs = null
@@ -367,25 +521,7 @@ fun PlayerScreen(vm: AppViewModel) {
             return@LaunchedEffect
         }
 
-        val prep: Prepared = try {
-            vm.prepare(p.entry, startAt, forceDirect.contains(p.entry.id), audioKey, subKey, forceTranscode.contains(p.entry.id), forceH264.contains(p.entry.id))
-        } catch (ex: CancellationException) {
-            throw ex
-        } catch (ex: Exception) {
-            Prepared(PlayRequest(p.entry.streamUrl, null, emptyList(), startAt, false), null)
-        }
-        curInfo = prep.info
-        AudioHints.dtsHd = dtsHdOf(prep.info, audioKey ?: Streams.pickAudio(prep.info, playback.audioLang))
-        curTranscoded = prep.req.transcoded
-        curSoft = prep.req.softCapable
-        // Plex HLS starts at the requested offset, so the player's own clock begins at 0 there.
-        posBaseMs = if (prep.req.transcoded && prep.req.startMs == 0L) startAt else 0L
-
-        val b = MediaItem.Builder().setUri(prep.req.uri)
-        val mime = prep.req.mime
-        if (mime != null) b.setMimeType(mime)
-        exo.setMediaItem(b.build(), prep.req.startMs)
-        exo.prepare()
+        load(prepareEntry(p.entry, startAt))
         exo.playWhenReady = true
         controlsTick += 1
 
@@ -499,7 +635,8 @@ fun PlayerScreen(vm: AppViewModel) {
     val barWanted = controlsVisible || paused || infoOpen
     val ch = channels.firstOrNull { it.id == currentId }
     val overlayOpen = guideOpen || trackMenuOpen || surfOpen
-    val barShown = barWanted && !overlayOpen && ch != null
+    val barShown = barWanted && !overlayOpen && (onDemand || ch != null)
+    val controls = if (onDemand) Ctl.onDemand else Ctl.live
 
     LaunchedEffect(barShown, surfOpen) {
         while (barShown || surfOpen) {
@@ -541,7 +678,26 @@ fun PlayerScreen(vm: AppViewModel) {
         }
     }
 
+    /** Benflix: move to [target]; a Plex transcode needs a new stream for that. */
+    fun vodSeekTo(target: Long) {
+        val dur = vm.vod.value?.entry?.durationMs ?: 0L
+        val t = if (dur > 0L) target.coerceIn(0L, (dur - 5_000L).coerceAtLeast(0L)) else target.coerceAtLeast(0L)
+        nextUp = null
+        if (curTranscoded && !curSoft) {
+            seekTarget = t
+            posNow = t - posBaseMs
+        } else {
+            exo.seekTo((t - posBaseMs).coerceAtLeast(0L))
+            posNow = (t - posBaseMs).coerceAtLeast(0L)
+        }
+    }
+
     fun restart() {
+        if (onDemand) {
+            vodSeekTo(0L)
+            exo.playWhenReady = true
+            return
+        }
         live = false
         if (!curTranscoded && exo.playbackState != Player.STATE_IDLE) {
             exo.seekTo(0L)
@@ -566,6 +722,11 @@ fun PlayerScreen(vm: AppViewModel) {
     }
 
     fun seekBy(deltaMs: Long) {
+        if (onDemand) {
+            vodSeekTo((seekTarget ?: vodPosition()) + deltaMs)
+            controlsTick += 1
+            return
+        }
         if (curTranscoded) return
         var t = exo.currentPosition + deltaMs
         val d = exo.duration
@@ -584,7 +745,7 @@ fun PlayerScreen(vm: AppViewModel) {
 
     fun activate(i: Int) {
         controlsTick += 1
-        when (Ctl.values()[i]) {
+        when (controls.getOrNull(i)) {
             Ctl.PLAY_PAUSE -> togglePause()
             Ctl.RESTART -> restart()
             Ctl.LIVE -> goLive()
@@ -592,18 +753,53 @@ fun PlayerScreen(vm: AppViewModel) {
             Ctl.SURF -> openSurf()
             Ctl.TRACKS -> trackMenuOpen = true
             Ctl.INFO -> infoOpen = !infoOpen
+            Ctl.BACK10 -> seekBy(-10_000L)
+            Ctl.FWD30 -> seekBy(30_000L)
+            Ctl.LIBRARY -> vm.back()
+            null -> Unit
         }
     }
 
     fun handleKey(key: Key): Boolean {
-        if (channels.isEmpty()) {
+        if (onDemand) {
+            val ok = key == Key.DirectionCenter || key == Key.Enter || key == Key.NumPadEnter
+            val next = nextUp
+            if (next != null && ok) {
+                vm.playVod(next)
+                return true
+            }
+            if (slate != null && ok) {
+                vm.back()
+                return true
+            }
+            // Up / Down show the controls, Left / Right skip while they are hidden
+            when {
+                key == Key.DirectionUp || key == Key.DirectionDown -> {
+                    controlsTick += 1
+                    return true
+                }
+                key == Key.DirectionLeft && !barWanted -> {
+                    seekBy(-10_000L)
+                    return true
+                }
+                key == Key.DirectionRight && !barWanted -> {
+                    seekBy(30_000L)
+                    return true
+                }
+                key == Key.ChannelUp || key == Key.ChannelDown -> return true
+                key == Key.Menu -> {
+                    trackMenuOpen = true
+                    return true
+                }
+            }
+        } else if (channels.isEmpty()) {
             if (key == Key.DirectionCenter || key == Key.Enter || key == Key.NumPadEnter || key == Key.Menu) {
                 vm.openSettings()
                 return true
             }
             return false
         }
-        val last = Ctl.values().size - 1
+        val last = controls.size - 1
         return when (key) {
             Key.DirectionUp, Key.ChannelUp -> {
                 vm.channelStep(1)
@@ -715,7 +911,9 @@ fun PlayerScreen(vm: AppViewModel) {
             surfOpen -> surfOpen = false
             guideOpen -> if (isTv) backAsk = true else guideOpen = false
             infoOpen -> infoOpen = false
-            controlsVisible -> controlsVisible = false
+            controlsVisible && !(onDemand && paused) -> controlsVisible = false
+            // Benflix: back to the library (the position is saved on the way out)
+            onDemand -> vm.back()
             paused -> exo.playWhenReady = true
             else -> exitAsk = true
         }
@@ -728,19 +926,20 @@ fun PlayerScreen(vm: AppViewModel) {
             guideOpen -> Unit
             trackMenuOpen -> trackMenuOpen = false
             surfOpen -> surfOpen = false
-            channels.isEmpty() -> vm.openSettings()
+            onDemand && nextUp != null -> nextUp?.let { vm.playVod(it) }
+            !onDemand && channels.isEmpty() -> vm.openSettings()
             infoOpen -> infoOpen = false
             controlsVisible -> controlsVisible = false
             else -> controlsTick += 1
         }
     }
     val onScreenDoubleTap: (Boolean) -> Unit = { left ->
-        if (!exitAsk && !guideOpen && !trackMenuOpen && !surfOpen && channels.isNotEmpty()) {
+        if (!exitAsk && !guideOpen && !trackMenuOpen && !surfOpen && (onDemand || channels.isNotEmpty())) {
             seekBy(if (left) -10_000L else 30_000L)
         }
     }
     val onScreenSwipe: (Int) -> Unit = { dir ->
-        if (!exitAsk && !guideOpen && !trackMenuOpen && channels.isNotEmpty()) {
+        if (!onDemand && !exitAsk && !guideOpen && !trackMenuOpen && channels.isNotEmpty()) {
             vm.channelStep(dir)
             controlsTick += 1
         }
@@ -774,7 +973,7 @@ fun PlayerScreen(vm: AppViewModel) {
             TrackRowData("Off", "", subOff) {
                 subKey = ""
                 vm.rememberLang(TrackKind.SUBTITLE, "")
-                if (subNeedsRestart(null)) vm.retune()
+                if (subNeedsRestart(null)) retune()
             }
         )
         if (info != null) {
@@ -790,7 +989,7 @@ fun PlayerScreen(vm: AppViewModel) {
                         subKey = st.key
                         val c = Langs.canon(st.lang)
                         if (c.isNotEmpty()) vm.rememberLang(TrackKind.SUBTITLE, c)
-                        if (subNeedsRestart(st)) vm.retune()
+                        if (subNeedsRestart(st)) retune()
                     }
                 )
             }
@@ -810,7 +1009,7 @@ fun PlayerScreen(vm: AppViewModel) {
                         AudioHints.dtsHd = Streams.isDtsHd(st)
                         val c = Langs.canon(st.lang)
                         if (c.isNotEmpty()) vm.rememberLang(TrackKind.AUDIO, c)
-                        if (curTranscoded || playback.dtsMode == DtsMode.CONVERT) vm.retune()
+                        if (curTranscoded || playback.dtsMode == DtsMode.CONVERT) retune()
                     }
                 )
             }
@@ -842,6 +1041,28 @@ fun PlayerScreen(vm: AppViewModel) {
                     }
                 )
             }
+        }
+    }
+
+    // direct play / smart / transcode, switchable while watching
+    val modeRows = PlayMode.values().map { m ->
+        TrackRowData(m.label, "", playback.mode == m) {
+            if (playback.mode != m) {
+                vm.updatePlayback(playback.copy(mode = m))
+                // a fresh choice: forget earlier automatic fall-backs for this title
+                forceDirect.remove(playingId)
+                forceTranscode.remove(playingId)
+                retune()
+            }
+        }
+    }
+    // a new bitrate limit applies once the viewer stops pressing
+    var bitrateInUse by remember { mutableIntStateOf(playback.maxMbps) }
+    LaunchedEffect(playback.maxMbps) {
+        if (playback.maxMbps != bitrateInUse) {
+            delay(900L)
+            bitrateInUse = playback.maxMbps
+            if (curTranscoded) retune()
         }
     }
 
@@ -881,7 +1102,7 @@ fun PlayerScreen(vm: AppViewModel) {
     )
 
     // ---- info panel + control bar data ------------------------------------------------------------------
-    val entry = ch?.entries?.firstOrNull { it.id == playingId }
+    val entry = if (onDemand) vodReq?.entry else ch?.entries?.firstOrNull { it.id == playingId }
     val infoLines: List<Pair<String, String>>? = if (infoOpen && entry != null) {
         val lines = ArrayList<Pair<String, String>>()
         if (vInfo != null) {
@@ -982,13 +1203,20 @@ fun PlayerScreen(vm: AppViewModel) {
             }
         )
 
-        if (channels.isEmpty()) {
+        if (!onDemand && channels.isEmpty()) {
             EmptyState(busy, status, Modifier.align(Alignment.Center))
         }
 
         val sl = slate
-        if (sl != null && ch != null && !guideOpen) {
+        if (sl != null && ch != null && !onDemand && !guideOpen) {
             Slate(ch, sl.headline, sl.title, sl.detail, sl.isError)
+        }
+        if (sl != null && onDemand) {
+            VodSlate(sl.headline, sl.title, sl.detail + "   ·   OK / BACK: library")
+        }
+        val upNext = nextUp
+        if (upNext != null) {
+            VodSlate("UP NEXT", upNext.displayTitle, upNext.displaySub + "   ·   OK: play now   ·   BACK: library")
         }
 
         if (ownActive && !guideOpen && sl == null) {
@@ -1009,7 +1237,25 @@ fun PlayerScreen(vm: AppViewModel) {
             enter = fadeIn() + slideInVertically { it / 3 },
             exit = fadeOut() + slideOutVertically { it / 3 }
         ) {
-            if (ch != null && entry != null) {
+            if (onDemand && entry != null) {
+                val total = entry.durationMs
+                val elapsed = (seekTarget ?: (posBaseMs + posNow)).coerceAtLeast(0L)
+                ControlBar(
+                    ch = null,
+                    entry = entry,
+                    next = null,
+                    live = false,
+                    paused = paused,
+                    transcoded = curTranscoded,
+                    selected = ctrlIndex,
+                    elapsedMs = elapsed,
+                    totalMs = total,
+                    endClockMs = tickNow + (total - elapsed).coerceAtLeast(0L),
+                    infoLines = infoLines,
+                    controls = controls,
+                    onActivate = { activate(it) }
+                )
+            } else if (ch != null && entry != null) {
                 val liveProg = Scheduler.programAt(ch, tickNow)
                 val total = entry.durationMs
                 val elapsed = if (live && liveProg != null && liveProg.entry.id == entry.id) {
@@ -1031,6 +1277,7 @@ fun PlayerScreen(vm: AppViewModel) {
                     totalMs = total,
                     endClockMs = endClock,
                     infoLines = infoLines,
+                    controls = controls,
                     onActivate = { activate(it) },
                     onChannel = {
                         vm.channelStep(it)
@@ -1056,6 +1303,10 @@ fun PlayerScreen(vm: AppViewModel) {
                 onSettings = {
                     guideOpen = false
                     vm.openSettings()
+                },
+                onBenflix = {
+                    guideOpen = false
+                    vm.openFlix()
                 },
                 onClose = { guideOpen = false },
                 loadInfo = { vm.streamsFor(it) }
@@ -1092,6 +1343,11 @@ fun PlayerScreen(vm: AppViewModel) {
                     formatLines = formatLines,
                     subs = subRows,
                     audio = audioRows,
+                    modes = modeRows,
+                    maxMbps = playback.maxMbps,
+                    onBitrate = { dir ->
+                        vm.updatePlayback(playback.copy(maxMbps = stepBitrate(playback.maxMbps, dir)))
+                    },
                     transcoded = curTranscoded,
                     adjust = adjust,
                     onClose = { trackMenuOpen = false }

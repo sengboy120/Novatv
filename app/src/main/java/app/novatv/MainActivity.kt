@@ -32,6 +32,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import app.novatv.ui.AddServerScreen
+import app.novatv.ui.FlixScreen
+import app.novatv.ui.HomeScreen
 import app.novatv.ui.Nova
 import app.novatv.ui.PlayerScreen
 import app.novatv.ui.ReorderScreen
@@ -74,7 +76,10 @@ class MainActivity : ComponentActivity() {
                 Box(Modifier.fillMaxSize().displayCutoutPadding()) {
                     Surface(color = Nova.bg, contentColor = Nova.text) {
                         when (screen) {
+                            Screen.HOME -> HomeScreen(vm)
                             Screen.PLAYER -> PlayerScreen(vm)
+                            Screen.FLIX -> FlixScreen(vm)
+                            Screen.FLIX_PLAY -> PlayerScreen(vm, onDemand = true)
                             Screen.SETTINGS -> SettingsScreen(vm)
                             Screen.ADD_SERVER -> AddServerScreen(vm)
                             Screen.REORDER -> ReorderScreen(vm)
